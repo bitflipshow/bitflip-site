@@ -10,6 +10,7 @@
 #   ./pull-data.sh <episode-number> [--skip-audio] [--skip-notes] [--refresh] [--force-audio]
 #   ./pull-data.sh <episode-number> --check-audio [--no-stems-ok]
 #   ./pull-data.sh <episode-number> --video [--force-video]
+#   ./pull-data.sh <episode-number> --postshow [--force-postshow]
 #   ./pull-data.sh 3
 #   ./pull-data.sh 42 --skip-audio
 #   ./pull-data.sh 42 --skip-notes
@@ -30,6 +31,11 @@
 #                  to video/bitflip-eNNNN.<ext>. Skips the download when the local
 #                  copy is current. Does not touch git or Outline.
 #   --force-video  With --video, download the video again even if it is current.
+#   --postshow     Only download the editor's post show (production/bonus/ in R2)
+#                  to audio/bitflip-eNNNN-postshow.<ext> and encode a 128k MP3
+#                  next to it (audio/bitflip-eNNNN-postshow.mp3) for Patreon.
+#                  Skips the download and the encode when they are current.
+#   --force-postshow  With --postshow, download and encode again.
 #
 # What --refresh keeps from the existing episode file:
 #   audioUrl, audioSize, duration  (written by publish.sh) unless Outline sets them
@@ -70,6 +76,8 @@ R2_BASE_DIR="PodBooth"        # Folder inside the bucket containing "Episode N" 
 R2_FULL_DIR="production/full"         # Subfolder holding the full episode audio
 R2_SPEAKERS_DIR="production/speakers" # Subfolder holding per-speaker tracks
 R2_VIDEO_DIR="production/video"       # Subfolder holding the final episode video
+R2_BONUS_DIR="production/bonus"       # Subfolder holding the post show (bonus content)
+POSTSHOW_MP3_BITRATE="128k"           # Keep in step with MP3_BITRATE in publish.sh
 
 ########################################
 # Globals
@@ -88,6 +96,8 @@ CHECK_AUDIO=false
 NO_STEMS_OK=false
 PULL_VIDEO=false
 FORCE_VIDEO=false
+PULL_POSTSHOW=false
+FORCE_POSTSHOW=false
 
 ########################################
 # Utility
@@ -111,6 +121,7 @@ usage() {
   echo "Usage: $0 <episode-number> [--skip-audio] [--skip-notes] [--refresh] [--force-audio]"
   echo "       $0 <episode-number> --check-audio [--no-stems-ok]"
   echo "       $0 <episode-number> --video [--force-video]"
+  echo "       $0 <episode-number> --postshow [--force-postshow]"
   echo "Example: $0 3"
   echo "         $0 42 --skip-audio"
   echo "         $0 42 --skip-notes"
@@ -140,19 +151,33 @@ parse_args() {
       --no-stems-ok) NO_STEMS_OK=true ;;
       --video) PULL_VIDEO=true ;;
       --force-video) FORCE_VIDEO=true ;;
+      --postshow) PULL_POSTSHOW=true ;;
+      --force-postshow) FORCE_POSTSHOW=true ;;
       *) usage ;;
     esac
     shift
   done
 
+  if [[ "$PULL_VIDEO" == true && "$PULL_POSTSHOW" == true ]]; then
+    fatal "--video and --postshow cannot be combined."
+  fi
   if [[ "$PULL_VIDEO" == true ]]; then
-    if [[ "$CHECK_AUDIO" == true || "$SKIP_AUDIO" == true || "$SKIP_NOTES" == true || "$REFRESH" == true || "$FORCE_AUDIO" == true || "$NO_STEMS_OK" == true ]]; then
+    if [[ "$CHECK_AUDIO" == true || "$SKIP_AUDIO" == true || "$SKIP_NOTES" == true || "$REFRESH" == true || "$FORCE_AUDIO" == true || "$NO_STEMS_OK" == true || "$FORCE_POSTSHOW" == true ]]; then
       fatal "--video only downloads the video and cannot be combined with other options (except --force-video)."
     fi
     return
   fi
   if [[ "$FORCE_VIDEO" == true ]]; then
     fatal "--force-video only applies to --video."
+  fi
+  if [[ "$PULL_POSTSHOW" == true ]]; then
+    if [[ "$CHECK_AUDIO" == true || "$SKIP_AUDIO" == true || "$SKIP_NOTES" == true || "$REFRESH" == true || "$FORCE_AUDIO" == true || "$NO_STEMS_OK" == true ]]; then
+      fatal "--postshow only downloads the post show and cannot be combined with other options (except --force-postshow)."
+    fi
+    return
+  fi
+  if [[ "$FORCE_POSTSHOW" == true ]]; then
+    fatal "--force-postshow only applies to --postshow."
   fi
 
   if [[ "$CHECK_AUDIO" == true ]]; then
@@ -952,7 +977,7 @@ print(item.get('Size', -1), int(ts))
 # matches until the editor uploads a new version.
 local_is_current() {
   local local_path="$1" remote_path="$2"
-  [[ "$FORCE_AUDIO" == true || "$FORCE_VIDEO" == true ]] && return 1
+  [[ "$FORCE_AUDIO" == true || "$FORCE_VIDEO" == true || "$FORCE_POSTSHOW" == true ]] && return 1
   [[ -f "$local_path" ]] || return 1
 
   local remote_stat remote_size remote_mtime
@@ -1177,6 +1202,84 @@ print(vids[0]['Name'])
 }
 
 ########################################
+# R2 Post Show Fetch (--postshow)
+########################################
+
+# Download the editor's post show (production/bonus/ in R2) to
+# audio/bitflip-eNNNN-postshow.<ext> and encode audio/bitflip-eNNNN-postshow.mp3
+# for Patreon. If the editor uploaded more than one audio file, the largest is
+# used. Both steps are skipped when the local files are current.
+fetch_postshow_r2() {
+  header "Fetching post show from R2" >&2
+
+  local script_dir
+  script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+  local local_audio_dir="${script_dir}/${AUDIO_DIR}"
+
+  local ep_dir
+  ep_dir=$(r2_find_episode_dir)
+  [[ -n "$ep_dir" ]] || fatal "No episode directory found in '${R2_BASE_DIR}/' matching episode ${EPISODE_NUM}."
+
+  local bonus_remote="${R2_BASE_DIR}/${ep_dir}/${R2_BONUS_DIR}"
+  local bonus_file
+  bonus_file=$(rclone lsjson "${R2_REMOTE}:${R2_BUCKET}/${bonus_remote}" 2>/dev/null | python3 -c "
+import json, re, sys
+try:
+    items = json.load(sys.stdin)
+except json.JSONDecodeError:
+    sys.exit(0)
+found = [i for i in items if not i.get('IsDir') and re.search(r'\.(wav|mp3)$', i.get('Name', ''), re.I)]
+if not found:
+    sys.exit(0)
+found.sort(key=lambda i: i.get('Size', 0), reverse=True)
+if len(found) > 1:
+    sys.stderr.write(f\"WARNING: {len(found)} audio files found, using the largest: '{found[0]['Name']}'.\\n\")
+print(found[0]['Name'])
+" || true)
+
+  [[ -n "$bonus_file" ]] || fatal "No post show (.wav or .mp3) found in '${bonus_remote}/' on R2 yet."
+
+  local src_ext
+  src_ext=$(python3 -c "import sys; print(sys.argv[1].rsplit('.', 1)[-1].lower())" "$bonus_file")
+  local src_local="${local_audio_dir}/bitflip-e${EPISODE_NUM_PADDED}-postshow.${src_ext}"
+  local mp3_local="${local_audio_dir}/bitflip-e${EPISODE_NUM_PADDED}-postshow.mp3"
+  mkdir -p "$local_audio_dir"
+
+  local downloaded=false
+  if local_is_current "$src_local" "${bonus_remote}/${bonus_file}"; then
+    log "Up to date, skipping download: $(basename "$src_local") (use --force-postshow to fetch again)" >&2
+  else
+    log "Downloading: ${bonus_file} → $(basename "$src_local")" >&2
+    rclone copyto --ignore-times -v --stats-one-line --stats=15s \
+      "${R2_REMOTE}:${R2_BUCKET}/${bonus_remote}/${bonus_file}" "$src_local" >&2 \
+      || fatal "Failed to download '${bonus_file}' from R2."
+    downloaded=true
+  fi
+
+  if [[ "$src_ext" == "mp3" ]]; then
+    log "Post show is already an MP3, no encode needed." >&2
+    echo "$src_local"
+    return
+  fi
+
+  if [[ "$downloaded" == false && "$FORCE_POSTSHOW" == false && -f "$mp3_local" && "$mp3_local" -nt "$src_local" ]]; then
+    log "MP3 is current, skipping encode: $(basename "$mp3_local")" >&2
+  else
+    require ffmpeg
+    log "Encoding: $(basename "$src_local") → $(basename "$mp3_local") (${POSTSHOW_MP3_BITRATE})" >&2
+    local mp3_tmp="${mp3_local}.part.mp3"
+    if ! ffmpeg -y -loglevel error -hide_banner -i "$src_local" \
+        -vn -c:a libmp3lame -b:a "$POSTSHOW_MP3_BITRATE" -id3v2_version 3 "$mp3_tmp" >&2; then
+      rm -f "$mp3_tmp"
+      fatal "ffmpeg could not encode '$(basename "$src_local")' to MP3."
+    fi
+    mv -f "$mp3_tmp" "$mp3_local"
+  fi
+  log "Post show saved: ${mp3_local}" >&2
+  echo "$mp3_local"
+}
+
+########################################
 # R2 Readiness Check (--check-audio)
 ########################################
 
@@ -1272,6 +1375,15 @@ main() {
     rclone listremotes 2>/dev/null | grep -qx "${R2_REMOTE}:" \
       || fatal "rclone remote '${R2_REMOTE}' not configured — run 'rclone config'."
     fetch_video_r2 >/dev/null
+    exit 0
+  fi
+
+  if [[ "$PULL_POSTSHOW" == true ]]; then
+    [[ "$AUDIO_SOURCE" == "r2" ]] || fatal "--postshow only works with AUDIO_SOURCE=r2."
+    require rclone
+    rclone listremotes 2>/dev/null | grep -qx "${R2_REMOTE}:" \
+      || fatal "rclone remote '${R2_REMOTE}' not configured — run 'rclone config'."
+    fetch_postshow_r2 >/dev/null
     exit 0
   fi
 
