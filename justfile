@@ -63,6 +63,13 @@ pull-audio episode *flags:
 pull-video episode *flags:
     ./pull-data.sh "{{ episode }}" --video {{ flags }}
 
+# Pull the editor's post show (production/bonus/ in R2) to audio/ and encode a
+# 128k MP3 for Patreon. Skips what is already current. Doesn't touch git or Outline.
+# Usage: just pull-postshow 3
+#        just pull-postshow 3 --force-postshow
+pull-postshow episode *flags:
+    ./pull-data.sh "{{ episode }}" --postshow {{ flags }}
+
 # Check that the editor's files (full audio + speaker stems) are in R2.
 # Changes nothing; exit status 0 means ready.
 # Usage: just check-audio 3
