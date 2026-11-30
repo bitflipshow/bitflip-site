@@ -112,11 +112,3 @@ def speaker_name(raw: Any, fallback: str = "Speaker") -> str:
     if raw.startswith("SPEAKER_"):
         return "Speaker_" + raw[len("SPEAKER_"):]
     return raw
-
-
-def segment_is_suppressible_filler(segment: dict[str, Any]) -> bool:
-    """Only drop a whole standalone phrase with strong non-speech evidence."""
-    text = segment.get("text", "")
-    if not isinstance(text, str) or not is_filler_phrase(text):
-        return False
-    return likely_silence_hallucination(segment)
