@@ -13,8 +13,8 @@
 #   --skip-encode         Use source audio as-is (must already be an MP3)
 #   --skip-upload         Skip R2 upload; save MP3 locally instead
 #   --output <file>       Local path for saved MP3 (used with --skip-upload)
-#   --transcribe          Transcribe via WhisperX API and generate chapters via Claude
-#   --no-chapters         Transcribe but skip Claude chapter generation
+#   --transcribe          Transcribe via WhisperX API and generate chapters via OpenRouter LLM
+#   --no-chapters         Transcribe but skip LLM chapter generation
 #   --generate-chapters   Generate chapters from existing ## Transcript in the episode file
 #   --force-chapters      Overwrite existing frontmatter chapters without prompting
 #   --open-pr             Commit episode file, push branch, and open a GitHub PR
@@ -49,8 +49,9 @@ WHISPER_LANG="en"
 WHISPER_VAD_FILTER="false"
 WHISPER_VAD_THRESHOLD="0.5"
 
-ANTHROPIC_API_KEY_FILE="~/.config/bitflip/anthropic_api_key"
-CLAUDE_MODEL="claude-haiku-5-5"
+OPENROUTER_API_KEY_FILE="~/.config/bitflip/openrouter_api_key"
+OPENROUTER_URL="https://openrouter.ai/api/v1/chat/completions"
+LLM_MODEL="anthropic/claude-haiku-5-5"
 SKIP_CLAUDE_FIX=false
 
 # Directories used for auto-resolution when an episode number is given
@@ -100,7 +101,7 @@ AUDIO_SIZE=""
 AUDIO_URL=""
 DURATION=""
 
-ANTHROPIC_API_KEY=""
+OPENROUTER_API_KEY=""
 GITHUB_TOKEN=""
 TRANSCRIPT_FILE=""
 FB_TOKEN=""
@@ -255,9 +256,9 @@ usage() {
   echo "  --output <file>       Save final MP3 to this path (implied by --skip-upload)"
   echo "  --transcript-output <file>  Write only the raw transcript to this file and stop"
   echo "                         (no episode .md required; resolves audio by number only)"
-  echo "  --transcribe          Transcribe via WhisperX API; generates chapters via Claude"
-  echo "  --no-chapters         Transcribe but skip Claude chapter generation"
-  echo "  --no-claude-fix       Skip Claude transcript correction step"
+  echo "  --transcribe          Transcribe via WhisperX API; generates chapters via OpenRouter LLM"
+  echo "  --no-chapters         Transcribe but skip LLM chapter generation"
+  echo "  --no-claude-fix       Skip LLM transcript correction step"
   echo "  --generate-chapters   Generate chapters from existing transcript in the episode markdown"
   echo "  --force-chapters      Overwrite existing frontmatter chapters without prompting"
   echo "  --open-pr             Commit episode file, push branch, and open a GitHub PR"
@@ -376,20 +377,20 @@ check_dependencies() {
 }
 
 ########################################
-# Anthropic API Key
+# OpenRouter API Key
 ########################################
 
-load_anthropic_api_key() {
-  local key_file="${ANTHROPIC_API_KEY_FILE/#\~/$HOME}"
+load_openrouter_api_key() {
+  local key_file="${OPENROUTER_API_KEY_FILE/#\~/$HOME}"
 
   if [[ -f "$key_file" ]]; then
-    ANTHROPIC_API_KEY=$(tr -d '[:space:]' < "$key_file")
+    OPENROUTER_API_KEY=$(tr -d '[:space:]' < "$key_file")
   else
-    ANTHROPIC_API_KEY="${ANTHROPIC_API_KEY:-}"
+    OPENROUTER_API_KEY="${OPENROUTER_API_KEY:-}"
   fi
 
-  if [[ -z "$ANTHROPIC_API_KEY" ]]; then
-    log "WARNING: No Anthropic API key found at $key_file and ANTHROPIC_API_KEY is not set."
+  if [[ -z "$OPENROUTER_API_KEY" ]]; then
+    log "WARNING: No OpenRouter API key found at $key_file and OPENROUTER_API_KEY is not set."
     log "         Chapter generation will be skipped."
   fi
 }
@@ -752,8 +753,8 @@ fix_transcript_with_claude() {
     log "[dry-run] Claude transcript correction"
     return
   fi
-  if [[ -z "$ANTHROPIC_API_KEY" ]]; then
-    log "WARNING: Anthropic API key not available — skipping transcript correction."
+  if [[ -z "$OPENROUTER_API_KEY" ]]; then
+    log "WARNING: OpenRouter API key not available — skipping transcript correction."
     return
   fi
 
@@ -763,10 +764,10 @@ fix_transcript_with_claude() {
   corrected_file=$(mktemp /tmp/transcript-fixed.XXXXXX.md)
   CLEANUP_FILES+=("$corrected_file")
 
-  python3 - "$CLAUDE_MODEL" "$ANTHROPIC_API_KEY" "$TRANSCRIPT_FILE" "$corrected_file" <<'PYEOF'
+  python3 - "$LLM_MODEL" "$OPENROUTER_API_KEY" "$TRANSCRIPT_FILE" "$corrected_file" "$OPENROUTER_URL" <<'PYEOF'
 import json, sys, urllib.request, urllib.error, time
 
-model, api_key, transcript_file, out_file = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+model, api_key, transcript_file, out_file, url = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5]
 
 SYSTEM = """You are a transcript editor for a homelab/self-hosting technology podcast. \
 Fix ONLY obvious ASR (automatic speech recognition) errors — misspelled product names, \
@@ -797,29 +798,35 @@ CHUNK_CHARS = 25000
 MAX_TOKENS = 16000
 MAX_RETRIES = 3
 
-def call_claude(chunk):
+def call_llm(chunk):
     payload = {
         "model": model,
         "max_tokens": MAX_TOKENS,
-        "output_config": {"effort": "low"},
-        "system": SYSTEM,
-        "messages": [{"role": "user", "content": chunk}],
+        "reasoning": {"effort": "low"},
+        "messages": [
+            {"role": "system", "content": SYSTEM},
+            {"role": "user", "content": chunk},
+        ],
     }
     req = urllib.request.Request(
-        "https://api.anthropic.com/v1/messages",
+        url,
         data=json.dumps(payload).encode(),
         headers={
-            "x-api-key": api_key,
-            "anthropic-version": "2023-06-01",
-            "content-type": "application/json",
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
         },
     )
-    with urllib.request.urlopen(req) as resp:
-        data = json.loads(resp.read())
-    # Haiku 5.5 may put thinking blocks first: read text blocks by type.
-    if data.get("stop_reason") != "end_turn":
-        raise RuntimeError(f"stop_reason={data.get('stop_reason')} (output incomplete)")
-    return "".join(b.get("text", "") for b in data.get("content", []) if b.get("type") == "text")
+    try:
+        with urllib.request.urlopen(req) as resp:
+            data = json.loads(resp.read())
+    except urllib.error.HTTPError as e:
+        raise RuntimeError(f"HTTP {e.code}: {e.read().decode(errors='replace')[:500]}")
+    if "error" in data:
+        raise RuntimeError(f"API error: {data['error']}")
+    choice = data["choices"][0]
+    if choice.get("finish_reason") != "stop":
+        raise RuntimeError(f"finish_reason={choice.get('finish_reason')} (output incomplete)")
+    return choice["message"].get("content") or ""
 
 with open(transcript_file) as f:
     content = f.read()
@@ -846,7 +853,7 @@ for i, chunk in enumerate(chunks, 1):
     last_err = None
     for attempt in range(1, MAX_RETRIES + 1):
         try:
-            text = call_claude(chunk)
+            text = call_llm(chunk)
             break
         except urllib.error.HTTPError as e:
             last_err = f"HTTP {e.code}: {e.read().decode()}"
@@ -855,10 +862,10 @@ for i, chunk in enumerate(chunks, 1):
         if attempt < MAX_RETRIES:
             time.sleep(5)
     else:
-        print(f"  WARNING: Claude API failed on chunk {i} after {MAX_RETRIES} attempts: {last_err}", flush=True)
+        print(f"  WARNING: LLM API failed on chunk {i} after {MAX_RETRIES} attempts: {last_err}", flush=True)
         sys.exit(1)
     if not text:
-        print(f"  WARNING: Claude returned empty text for chunk {i}", flush=True)
+        print(f"  WARNING: LLM returned empty text for chunk {i}", flush=True)
         sys.exit(1)
     corrected_parts.append(text)
 
@@ -904,9 +911,9 @@ generate_chapters_from_transcript() {
     fi
   fi
 
-  if [[ -z "$ANTHROPIC_API_KEY" ]]; then
-    log "WARNING: Anthropic API key not available — skipping chapter generation."
-    log "         Add your key to ${ANTHROPIC_API_KEY_FILE} or set ANTHROPIC_API_KEY in the environment."
+  if [[ -z "$OPENROUTER_API_KEY" ]]; then
+    log "WARNING: OpenRouter API key not available — skipping chapter generation."
+    log "         Add your key to ${OPENROUTER_API_KEY_FILE} or set OPENROUTER_API_KEY in the environment."
     return
   fi
 
@@ -947,20 +954,20 @@ Rules:
 Transcript:
 ${transcript_content}"
 
-  log "Calling Claude API (${CLAUDE_MODEL})..."
+  log "Calling OpenRouter (${LLM_MODEL})..."
 
   local payload_file response_file
-  payload_file=$(mktemp /tmp/bitflip-claude-payload.XXXXXX.json)
-  response_file=$(mktemp /tmp/bitflip-claude-response.XXXXXX.json)
+  payload_file=$(mktemp /tmp/bitflip-llm-payload.XXXXXX.json)
+  response_file=$(mktemp /tmp/bitflip-llm-response.XXXXXX.json)
   CLEANUP_FILES+=("$payload_file" "$response_file")
 
-  python3 - "$CLAUDE_MODEL" "$prompt" "$payload_file" <<'PYEOF'
+  python3 - "$LLM_MODEL" "$prompt" "$payload_file" <<'PYEOF'
 import json, sys
 model, prompt, out = sys.argv[1], sys.argv[2], sys.argv[3]
 payload = {
     "model": model,
     "max_tokens": 4096,
-    "output_config": {"effort": "low"},
+    "reasoning": {"effort": "low"},
     "messages": [{"role": "user", "content": prompt}],
 }
 with open(out, "w") as f:
@@ -969,20 +976,19 @@ PYEOF
 
   local http_status
   http_status=$(retry 3 5 curl -s -o "$response_file" -w "%{http_code}" \
-    https://api.anthropic.com/v1/messages \
-    -H "x-api-key: ${ANTHROPIC_API_KEY}" \
-    -H "anthropic-version: 2023-06-01" \
-    -H "content-type: application/json" \
+    "$OPENROUTER_URL" \
+    -H "Authorization: Bearer ${OPENROUTER_API_KEY}" \
+    -H "Content-Type: application/json" \
     -d @"$payload_file")
 
   if [[ "$http_status" != "200" ]]; then
-    log "WARNING: Claude API returned HTTP ${http_status} — skipping chapter generation."
+    log "WARNING: OpenRouter API returned HTTP ${http_status} — skipping chapter generation."
     log "         Response: $(cat "$response_file")"
     return
   fi
 
-  if ! grep -q '"content"' "$response_file"; then
-    log "WARNING: Claude response missing 'content' field — skipping chapter generation."
+  if ! grep -q '"choices"' "$response_file"; then
+    log "WARNING: LLM response missing 'choices' field — skipping chapter generation."
     log "         Response: $(cat "$response_file")"
     return
   fi
@@ -992,16 +998,15 @@ PYEOF
 import json, sys
 with open('${response_file}') as f:
     data = json.load(f)
-# Haiku 5.5 may put thinking blocks first: read text blocks by type.
-if data.get('stop_reason') != 'end_turn':
-    sys.stderr.write(f\"stop_reason={data.get('stop_reason')}\\n\")
+choice = data['choices'][0]
+if choice.get('finish_reason') != 'stop':
+    sys.stderr.write(f\"finish_reason={choice.get('finish_reason')}\\n\")
     sys.exit(0)
-text = ''.join(b.get('text', '') for b in data.get('content', []) if b.get('type') == 'text')
-print(text, end='')
+print(choice['message'].get('content') or '', end='')
 ")
 
   if [[ -z "$raw_yaml" ]]; then
-    log "WARNING: Claude returned an empty response — skipping chapter generation."
+    log "WARNING: LLM returned an empty response — skipping chapter generation."
     return
   fi
 
@@ -1468,7 +1473,7 @@ main() {
   check_dependencies
 
   if [[ "$DO_TRANSCRIBE" == true || "$DO_GENERATE_CHAPTERS" == true ]]; then
-    load_anthropic_api_key
+    load_openrouter_api_key
   fi
   if [[ "$OPEN_PR" == true ]]; then
     load_github_token
