@@ -44,6 +44,11 @@ WHISPER_API_URL="${WHISPER_API_URL:-localhost:8200}"
 WHISPER_API_KEY="" # optional
 WHISPER_MODEL="large-v3-turbo"
 WHISPER_LANG="en"
+# Punctuated, lightly conversational sample text nudges Whisper toward the same style.
+# Both can be overridden from the environment (set to "" to disable).
+WHISPER_PROMPT="${WHISPER_PROMPT-Welcome to BitFlip. I'm Geoff, here with Adam, Alex, and Stephen. So, how's it going?}"
+# Keep short: hotwords + prompt share a ~220-token budget, and long lists invite hallucinated hotwords.
+WHISPER_HOTWORDS="${WHISPER_HOTWORDS-BitFlip, Geoff, Stephen, Adam, Alex, UniFi, Proxmox, Unraid, Bambu, Tailscale, Jellyfin, Home Assistant, Plex, PlexAmp, LXC, Zigbee, Z-Wave, TrueNAS, ESPHome, Bitwarden, Hermes, Snapmaker, Bazzite, Navidrome, Sendspin, Dockhand, OPNsense, JetKVM}"
 # This API wrapper forwards vad_filter to WhisperX's pipeline (unsupported).
 # Keep false; the WhisperX pipeline still runs its own VAD internally.
 WHISPER_VAD_FILTER="false"
@@ -607,6 +612,34 @@ run_transcription() {
   fi
 }
 
+# Keep the raw WhisperX JSON in audio/<NNNN>/whisper/ so the converters can be
+# re-run (e.g. after changing them) without transcribing again.
+save_raw_transcription() {
+  local script_dir="$1" src="$2"
+  if [[ ! "$EPISODE_NUM_PADDED" =~ ^[0-9]+$ ]]; then
+    log "No episode number; raw WhisperX JSON not saved"
+    return 0
+  fi
+  # Optional step: never abort the run. Copy into a temp dir first and only
+  # replace the previous save once the copy has fully succeeded.
+  local dest="${script_dir}/${AUDIO_DIR}/${EPISODE_NUM_PADDED}/whisper"
+  local staging="${dest}.new"
+  local copied=false
+  if rm -rf "$staging" && mkdir -p "$staging"; then
+    if [[ -d "$src" ]]; then
+      cp "$src"/* "$staging"/ && copied=true
+    else
+      cp "$src" "${staging}/mix.json" && copied=true
+    fi
+  fi
+  if [[ "$copied" == true ]] && rm -rf "$dest" && mv "$staging" "$dest"; then
+    log "Raw WhisperX JSON saved to ${AUDIO_DIR}/${EPISODE_NUM_PADDED}/whisper/"
+  else
+    rm -rf "$staging" 2>/dev/null || true
+    log "WARNING: could not save raw WhisperX JSON to ${dest}; continuing"
+  fi
+}
+
 transcribe_single_api() {
   local script_dir="$1"
 
@@ -637,6 +670,8 @@ transcribe_single_api() {
     -F "vad_filter=${WHISPER_VAD_FILTER}" \
     -F "vad_threshold=${WHISPER_VAD_THRESHOLD}" \
     -F "diarize=true" \
+    --form-string "prompt=${WHISPER_PROMPT}" \
+    --form-string "hotwords=${WHISPER_HOTWORDS}" \
     -F "align=true" \
     -F "response_format=verbose_json" \
     "${speaker_args[@]}")
@@ -645,7 +680,10 @@ transcribe_single_api() {
     fatal "WhisperX API returned HTTP ${http_status}: $(cat "$response_file")"
   fi
 
-  python3 "${script_dir}/scripts/whisperx_api_to_md.py" "$response_file" "$TRANSCRIPT_FILE"
+  save_raw_transcription "$script_dir" "$response_file"
+
+  WHISPER_PROMPT="$WHISPER_PROMPT" WHISPER_HOTWORDS="$WHISPER_HOTWORDS" \
+    python3 "${script_dir}/scripts/whisperx_api_to_md.py" "$response_file" "$TRANSCRIPT_FILE" "$SOURCE_AUDIO"
 }
 
 transcribe_tracks_api() {
@@ -676,6 +714,8 @@ transcribe_tracks_api() {
     fi
 
     log "  Transcribing track: ${speaker} (${bname})"
+    # Lets the converter measure this track's audio.
+    printf '%s\n' "$track" > "${json_dir}/${speaker}.track"
 
     http_status=$(curl -s -o "$out_file" -w "%{http_code}" \
       --max-time 1800 \
@@ -687,6 +727,8 @@ transcribe_tracks_api() {
       -F "vad_filter=${WHISPER_VAD_FILTER}" \
       -F "vad_threshold=${WHISPER_VAD_THRESHOLD}" \
       -F "diarize=false" \
+      --form-string "prompt=${WHISPER_PROMPT}" \
+      --form-string "hotwords=${WHISPER_HOTWORDS}" \
       -F "align=true" \
       -F "response_format=verbose_json")
 
@@ -695,7 +737,10 @@ transcribe_tracks_api() {
     fi
   done < <(find "$tracks_dir" -maxdepth 1 \( -name "[0-9]*-*.wav" -o -name "[0-9]*-*.mp3" \) -print0 | sort -z)
 
-  python3 "${script_dir}/scripts/whisperx_tracks_api_to_md.py" "$json_dir" "$TRANSCRIPT_FILE"
+  save_raw_transcription "$script_dir" "$json_dir"
+
+  WHISPER_PROMPT="$WHISPER_PROMPT" WHISPER_HOTWORDS="$WHISPER_HOTWORDS" \
+    python3 "${script_dir}/scripts/whisperx_tracks_api_to_md.py" "$json_dir" "$TRANSCRIPT_FILE"
 }
 
 append_transcript() {
@@ -791,6 +836,13 @@ Known corrections to apply (and similar patterns):
 - radar → Radarr
 - Proximox → Proxmox
 - rustic → Restic
+- Jeff → Geoff, ONLY when it refers to the host (addressed directly or a speaker label); leave other Jeffs (Jeff Geerling, Jeff Bezos, etc.) alone
+- Steven → Stephen, ONLY when it refers to the host; leave other Stevens alone
+- tail scale / TailScale → Tailscale
+- Unifi / unify → UniFi, ONLY when it names the Ubiquiti product line; leave the ordinary verb "unify" alone
+- Jet KVM → JetKVM
+- OPN sense → OPNsense
+- min io / Minio → MinIO
 
 Return ONLY the corrected text — no commentary, no preamble, no explanation."""
 

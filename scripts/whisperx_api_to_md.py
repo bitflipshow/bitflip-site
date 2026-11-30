@@ -11,21 +11,19 @@ from pathlib import Path
 from typing import Any
 
 try:
+    from .audio_energy import is_suspicious, silent_segments
     from .transcript_common import (
         fmt_ts,
-        is_filler_phrase,
         segment_bounds,
-        segment_is_suppressible_filler,
         speaker_name,
         validate_segments,
         valid_word_bounds,
     )
 except ImportError:  # direct execution as `python scripts/whisperx_api_to_md.py`
+    from audio_energy import is_suspicious, silent_segments
     from transcript_common import (
         fmt_ts,
-        is_filler_phrase,
         segment_bounds,
-        segment_is_suppressible_filler,
         speaker_name,
         validate_segments,
         valid_word_bounds,
@@ -35,8 +33,10 @@ MERGE_GAP = 5.0
 MERGE_MIN_WORDS = 4
 
 
-def convert(data: Any, source: str = "response") -> tuple[str, int, int]:
+def convert(data: Any, source: str = "response", audio_path: str | None = None,
+            prompt: str = "", hotwords: str = "") -> tuple[str, int, int]:
     segments = validate_segments(data, source)
+    silent = silent_segments(segments, audio_path, "mix", prompt, hotwords)
     lines: list[tuple[float, str, str, float]] = []
     dropped_fillers = 0
     kept_filler_candidates = 0
@@ -44,10 +44,10 @@ def convert(data: Any, source: str = "response") -> tuple[str, int, int]:
     for index, segment in enumerate(segments):
         seg_start, seg_end = segment_bounds(segment)
         text = segment.get("text", "").strip()
-        if segment_is_suppressible_filler(segment):
+        if index in silent:
             dropped_fillers += 1
             continue
-        if text and is_filler_phrase(text):
+        if text and is_suspicious(text, prompt, hotwords):
             kept_filler_candidates += 1
 
         words = segment.get("words", [])
@@ -65,6 +65,7 @@ def convert(data: Any, source: str = "response") -> tuple[str, int, int]:
             if current_words and current_speaker is not None:
                 lines.append((current_start, current_speaker, " ".join(current_words), current_end))
 
+        last_end = seg_start  # untimed (unaligned) words follow the previous word
         for word in words:
             if not isinstance(word, dict):
                 raise ValueError(f"{source}: segment {index} contains a non-object word")
@@ -72,7 +73,8 @@ def convert(data: Any, source: str = "response") -> tuple[str, int, int]:
             if not isinstance(word_text, str):
                 raise ValueError(f"{source}: segment {index} contains invalid word text")
             word_text = word_text.strip()
-            word_start, word_end = valid_word_bounds(word, seg_start)
+            word_start, word_end = valid_word_bounds(word, last_end)
+            last_end = word_end
             word_speaker = speaker_name(word.get("speaker"), speaker_name(segment.get("speaker")))
 
             if current_speaker is None:
@@ -129,14 +131,19 @@ def write_atomic(path: str, content: str) -> None:
 
 
 def main() -> int:
-    if len(sys.argv) != 3:
-        print(f"Usage: {sys.argv[0]} <response.json> <output.md>", file=sys.stderr)
+    if len(sys.argv) not in (3, 4):
+        print(f"Usage: {sys.argv[0]} <response.json> <output.md> [source-audio]", file=sys.stderr)
         return 2
-    response_path, output_path = sys.argv[1:]
+    response_path, output_path = sys.argv[1:3]
+    audio_path = sys.argv[3] if len(sys.argv) == 4 else None
     try:
         with open(response_path, encoding="utf-8") as source:
             data = json.load(source)
-        content, dropped, kept = convert(data, response_path)
+        content, dropped, kept = convert(
+            data, response_path, audio_path,
+            prompt=os.environ.get("WHISPER_PROMPT", ""),
+            hotwords=os.environ.get("WHISPER_HOTWORDS", ""),
+        )
         write_atomic(output_path, content)
     except (OSError, json.JSONDecodeError, ValueError) as error:
         print(f"ERROR: {error}", file=sys.stderr)
@@ -145,9 +152,9 @@ def main() -> int:
     line_count = sum(1 for line in content.splitlines() if line.startswith("**"))
     print(f"Transcript written: {output_path} ({line_count} lines)")
     if dropped:
-        print(f"Suppressed {dropped} standalone filler phrase(s) with strong non-speech evidence")
+        print(f"Suppressed {dropped} suspicious phrase(s) with no matching sound")
     if kept:
-        print(f"Kept {kept} standalone filler candidate(s): not enough evidence to suppress")
+        print(f"Kept {kept} suspicious phrase(s): not shown to be silent")
     return 0
 
 
