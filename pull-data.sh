@@ -34,7 +34,9 @@
 #   --postshow     Only download the editor's post show (production/bonus/ in R2)
 #                  to audio/bitflip-eNNNN-postshow.<ext> and encode a 128k MP3
 #                  next to it (audio/bitflip-eNNNN-postshow.mp3) for Patreon.
-#                  Skips the download and the encode when they are current.
+#                  A post show video in the same folder, if there is one, goes to
+#                  video/bitflip-eNNNN-postshow.<ext>.
+#                  Skips the downloads and the encode when they are current.
 #   --force-postshow  With --postshow, download and encode again.
 #
 # What --refresh keeps from the existing episode file:
@@ -1209,6 +1211,48 @@ print(vids[0]['Name'])
 # audio/bitflip-eNNNN-postshow.<ext> and encode audio/bitflip-eNNNN-postshow.mp3
 # for Patreon. If the editor uploaded more than one audio file, the largest is
 # used. Both steps are skipped when the local files are current.
+
+# The post show video is optional: download it to video/ when the editor uploaded
+# one (the largest, if several). Logs only; prints nothing on stdout.
+fetch_postshow_video() {
+  local bonus_remote="$1" video_dir="$2"
+  local video_file
+  video_file=$(rclone lsjson "${R2_REMOTE}:${R2_BUCKET}/${bonus_remote}" 2>/dev/null | python3 -c "
+import json, re, sys
+try:
+    items = json.load(sys.stdin)
+except json.JSONDecodeError:
+    sys.exit(0)
+vids = [i for i in items if not i.get('IsDir') and re.search(r'\.(mp4|mov|mkv|webm|m4v)$', i.get('Name', ''), re.I)]
+if not vids:
+    sys.exit(0)
+vids.sort(key=lambda i: i.get('Size', 0), reverse=True)
+if len(vids) > 1:
+    sys.stderr.write(f\"WARNING: {len(vids)} post show videos found, using the largest: '{vids[0]['Name']}'.\\n\")
+print(vids[0]['Name'])
+" || true)
+
+  if [[ -z "$video_file" ]]; then
+    log "No post show video in R2 (audio only)."
+    return 0
+  fi
+
+  local video_ext
+  video_ext=$(python3 -c "import sys; print(sys.argv[1].rsplit('.', 1)[-1].lower())" "$video_file")
+  local video_local="${video_dir}/bitflip-e${EPISODE_NUM_PADDED}-postshow.${video_ext}"
+  mkdir -p "$video_dir"
+
+  if local_is_current "$video_local" "${bonus_remote}/${video_file}"; then
+    log "Up to date, skipping download: $(basename "$video_local") (use --force-postshow to fetch again)"
+  else
+    log "Downloading: ${video_file} → $(basename "$video_local")"
+    rclone copyto --ignore-times -v --stats-one-line --stats=15s \
+      "${R2_REMOTE}:${R2_BUCKET}/${bonus_remote}/${video_file}" "$video_local" >&2 \
+      || fatal "Failed to download '${video_file}' from R2."
+  fi
+  log "Post show video saved: ${video_local}"
+}
+
 fetch_postshow_r2() {
   header "Fetching post show from R2" >&2
 
@@ -1255,6 +1299,8 @@ print(found[0]['Name'])
       || fatal "Failed to download '${bonus_file}' from R2."
     downloaded=true
   fi
+
+  fetch_postshow_video "$bonus_remote" "${script_dir}/${VIDEO_DIR}"
 
   if [[ "$src_ext" == "mp3" ]]; then
     log "Post show is already an MP3, no encode needed." >&2
