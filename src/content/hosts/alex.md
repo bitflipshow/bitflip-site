@@ -12,7 +12,7 @@ social:
 
 > "Curiously enough, the only thing that went through the mind of the bowl of petunias as it fell was `Oh no, not again.`"
 
-Alex has been active in the self-hosting space for well over a decade. He co-founded Linuxserver.io, co-hosted the [Self-Hosted](https://selfhosted.show) podcast, spent 6 years at Red Hat and, today, works for Tailscale as Head of Developer Relations.
+Alex has been active in the self-hosting space for well over a decade. He co-founded Linuxserver.io, co-hosted the [Self-Hosted](https://selfhosted.show) podcast, spent 6 years at Red Hat, and led Developer Relations at Tailscale. He is now Head of Product Marketing at Unraid.
 
 Originally he trained as classical musician but fell into a part time job at the Apple Store in 2009, and thus began a career in tech. He's worked in DevOps and runs as much as he possibly can in containers. Docker is life.
 
